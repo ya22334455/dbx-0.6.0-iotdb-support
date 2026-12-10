@@ -14,7 +14,7 @@ on:
       include_windows:
         description: 'Also build Windows x64 installer & portable ZIP'
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -48,10 +48,10 @@ jobs:
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if [ "${{ inputs.include_windows }}" = "true" ]; then
-            MATRIX='{"include":[{"platform":"macos-15","target":"aarch64-apple-darwin"},{"platform":"macos-15-intel","target":"x86_64-apple-darwin"},{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"}]}'
-          else
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_windows }}" = "false" ]; then
             MATRIX='{"include":[{"platform":"macos-15","target":"aarch64-apple-darwin"},{"platform":"macos-15-intel","target":"x86_64-apple-darwin"}]}'
+          else
+            MATRIX='{"include":[{"platform":"macos-15","target":"aarch64-apple-darwin"},{"platform":"macos-15-intel","target":"x86_64-apple-darwin"},{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"}]}'
           fi
           echo "matrix_json=${MATRIX}" >> "$GITHUB_OUTPUT"
           echo "Prepared release_tag=${TAG}, matrix=${MATRIX}"
