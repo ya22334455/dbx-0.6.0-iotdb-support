@@ -51,7 +51,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_windows }}" = "false" ]; then
             MATRIX='{"include":[{"platform":"macos-15","target":"aarch64-apple-darwin"},{"platform":"macos-15-intel","target":"x86_64-apple-darwin"}]}'
           else
-            MATRIX='{"include":[{"platform":"macos-15","target":"aarch64-apple-darwin"},{"platform":"macos-15-intel","target":"x86_64-apple-darwin"},{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"}]}'
+            MATRIX='{"include":[{"platform":"macos-15","target":"aarch64-apple-darwin"},{"platform":"macos-15-intel","target":"x86_64-apple-darwin"},{"platform":"windows-2022","target":"x86_64-pc-windows-msvc"}]}'
           fi
           echo "matrix_json=${MATRIX}" >> "$GITHUB_OUTPUT"
           echo "Prepared release_tag=${TAG}, matrix=${MATRIX}"
@@ -296,6 +296,12 @@ jobs:
             echo "Notarization disabled (ad-hoc or incomplete Apple credentials)."
           fi
 
+      - name: Configure Windows C++ build env
+        if: startsWith(matrix.platform, 'windows')
+        shell: pwsh
+        run: |
+          "NUM_JOBS=2" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
@@ -309,7 +315,7 @@ jobs:
           args: --target ${{ matrix.target }} ${{ steps.tauri-signing.outputs.extra_args }}
 
       - name: Upload Windows portable ZIP
-        if: matrix.platform == 'windows-latest'
+        if: startsWith(matrix.platform, 'windows')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
