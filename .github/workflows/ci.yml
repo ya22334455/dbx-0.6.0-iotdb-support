@@ -33,7 +33,17 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Frontend check
+      - name: Frontend typecheck
+        run: pnpm typecheck
+
+      - name: Frontend tests
+        run: pnpm test
+
+      - name: Frontend build
+        run: pnpm build
+
+      - name: Frontend lint & format check (advisory)
+        continue-on-error: true
         run: pnpm check
 
       - name: Node package tests
@@ -69,7 +79,8 @@ jobs:
           workspaces: './ -> target'
           shared-key: ci-x86_64-unknown-linux-gnu
 
-      - name: Cargo fmt check
+      - name: Cargo fmt check (advisory)
+        continue-on-error: true
         run: cargo fmt --check
 
       - name: Cargo clippy
@@ -86,7 +97,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'

@@ -53,7 +53,8 @@ pub async fn fetch_latest_release() -> Result<TauriRelease, String> {
         .await
         .and_then(|r| r.error_for_status())
     {
-        let mut release = resp.json::<TauriRelease>().await.map_err(|e| format!("Failed to parse update response: {e}"))?;
+        let mut release =
+            resp.json::<TauriRelease>().await.map_err(|e| format!("Failed to parse update response: {e}"))?;
         if let Ok(github) = fetch_github_release_metadata(&client, &release.version).await {
             release.github = Some(github);
         }
