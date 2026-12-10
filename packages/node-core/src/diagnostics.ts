@@ -25,13 +25,6 @@ export function isDirectQueryType(dbType: string): dbType is DirectQueryType {
 
 export const BRIDGE_REQUIRED_TYPES = [
   "redis",
-  "kafka",
-  "rabbitmq",
-  "activemq",
-  "rocketmq",
-  "mqtt",
-  "nats",
-  "pulsar",
   "mongodb",
   "duckdb",
   "clickhouse",
