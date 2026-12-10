@@ -1,0 +1,453 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v0.6.0)'
+        required: false
+        default: 'v0.6.0'
+        type: string
+      include_windows:
+        description: 'Also build Windows x64 installer & portable ZIP'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      matrix_json: ${{ steps.meta.outputs.matrix_json }}
+    steps:
+      - name: Resolve release metadata and build matrix
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag_name }}"
+            if [ -z "$TAG" ]; then
+              TAG="v0.6.0"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$TAG" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "${{ inputs.include_windows }}" = "true" ]; then
+            MATRIX='{"include":[{"platform":"macos-15","target":"aarch64-apple-darwin"},{"platform":"macos-15-intel","target":"x86_64-apple-darwin"},{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"}]}'
+          else
+            MATRIX='{"include":[{"platform":"macos-15","target":"aarch64-apple-darwin"},{"platform":"macos-15-intel","target":"x86_64-apple-darwin"}]}'
+          fi
+          echo "matrix_json=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "Prepared release_tag=${TAG}, matrix=${MATRIX}"
+
+  bump-jdbc-plugin-version:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.bump.outputs.changed }}
+      old_version: ${{ steps.bump.outputs.old_version }}
+      new_version: ${{ steps.bump.outputs.new_version }}
+      prev_tag: ${{ steps.prev-tag.outputs.prev_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find previous release tag
+        id: prev-tag
+        shell: bash
+        run: |
+          PREV_TAG=$(git tag --sort=-creatordate | grep '^v' | sed -n '2p' || true)
+          if [ -z "$PREV_TAG" ]; then
+            PREV_TAG=$(git rev-list --max-parents=0 HEAD)
+          fi
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Comparing ${PREV_TAG}..HEAD"
+
+      - name: Detect JDBC plugin changes and bump version
+        id: bump
+        shell: bash
+        run: |
+          BUMP_OUTPUT="$(node .github/scripts/bump-jdbc-plugin-version.mjs "${{ steps.prev-tag.outputs.prev_tag }}" HEAD --write)"
+          echo "$BUMP_OUTPUT"
+          echo "$BUMP_OUTPUT" >> "$GITHUB_OUTPUT"
+
+      - name: Commit JDBC plugin version bump
+        if: steps.bump.outputs.changed == 'true'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add plugins/jdbc/pom.xml plugins/jdbc/manifest.json
+          git commit -m "chore(jdbc): bump plugin version [skip ci]"
+          echo "Skip pushing JDBC bump to main during tag release (avoids extra branch runs)."
+
+  build:
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix_json) }}
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # etcd-client (and prost) require protoc on the runner
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # rdkafka-sys (cmake-build) requires cmake on macOS runners
+      - name: Ensure cmake on macOS
+        if: startsWith(matrix.platform, 'macos')
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+          uname -m
+
+      - name: Compute Rust dependency hash
+        id: deps-hash
+        shell: bash
+        run: |
+          {
+            find . -name Cargo.toml -not -path './target/*' -print0 \
+              | sort -z \
+              | xargs -0 sed -E '/^version = /d'
+            grep -v '^version = ' Cargo.lock
+          } | sha256sum | cut -d' ' -f1 | {
+            read -r hash
+            echo "hash=${hash:0:20}" >> "$GITHUB_OUTPUT"
+          }
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './ -> target'
+          shared-key: release-${{ matrix.target }}-${{ steps.deps-hash.outputs.hash }}
+          add-rust-environment-hash-key: false
+          cache-on-failure: true
+
+      - name: Install Apple certificate (macOS)
+        if: startsWith(matrix.platform, 'macos')
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "No APPLE_CERTIFICATE secret; skip signing (unsigned macOS build)."
+            exit 0
+          fi
+          CERTIFICATE_PATH=$RUNNER_TEMP/certificate.p12
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          if ! echo -n "$APPLE_CERTIFICATE" | base64 --decode -o $CERTIFICATE_PATH 2>/dev/null; then
+            echo "APPLE_CERTIFICATE is not valid base64; skip signing (unsigned macOS build)."
+            exit 0
+          fi
+          if ! security create-keychain -p "" $KEYCHAIN_PATH; then
+            echo "Failed to create keychain; skip signing."
+            exit 0
+          fi
+          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
+          security unlock-keychain -p "" $KEYCHAIN_PATH
+          if ! security import $CERTIFICATE_PATH -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH; then
+            echo "Failed to import Apple certificate (invalid p12/password); skip signing."
+            exit 0
+          fi
+          security set-key-partition-list -S apple-tool:,apple: -k "" $KEYCHAIN_PATH
+          security list-keychains -d user -s $KEYCHAIN_PATH login.keychain-db
+          echo "Apple certificate installed."
+
+      - name: Install system dependencies (Linux)
+        if: startsWith(matrix.platform, 'ubuntu')
+        run: |
+          sudo apt-get update
+          # Tauri/GTK + rdkafka-sys (librdkafka) + protoc extras
+          sudo apt-get install -y \
+            build-essential cmake pkg-config \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libappindicator3-dev librsvg2-dev \
+            patchelf libssl-dev xdg-utils protobuf-compiler \
+            libcurl4-openssl-dev libsasl2-dev zlib1g-dev
+
+      - name: Setup Tauri signing key
+        id: tauri-signing
+        shell: bash
+        env:
+          TAURI_KEY_B64: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_BASE64 }}
+          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_KEY_B64" ]; then
+            echo "No TAURI_SIGNING_PRIVATE_KEY_BASE64; skip updater artifacts signing."
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! echo "$TAURI_KEY_B64" | base64 --decode > "$RUNNER_TEMP/updater.key" 2>/dev/null; then
+            echo "Invalid TAURI_SIGNING_PRIVATE_KEY_BASE64; skip updater artifacts signing."
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEY_B64=$(base64 < "$RUNNER_TEMP/updater.key" | tr -d '\r\n')
+          echo "TAURI_SIGNING_PRIVATE_KEY=$KEY_B64" >> "$GITHUB_ENV"
+          if [ -n "$TAURI_KEY_PASSWORD" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$TAURI_KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > "$RUNNER_TEMP/updater-override.json"
+          echo "extra_args=--config $RUNNER_TEMP/updater-override.json" >> "$GITHUB_OUTPUT"
+          echo "Tauri updater signing key loaded."
+
+      - name: Generate release notes
+        id: release-notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          BODY="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${RELEASE_TAG}" \
+            --jq '.body' 2>/dev/null || true)"
+          if [ -z "$BODY" ]; then
+            BODY="## DBX-X ${RELEASE_TAG}"
+          fi
+          DELIM="RELEASE_NOTES_$(date +%s%N)"
+          {
+            echo "body<<$DELIM"
+            printf '%s\n' "$BODY"
+            printf '\n---\n\n'
+            printf '### macOS 安装包选择（双芯片支持）\n\n'
+            printf -- '- **Apple Silicon（M1 / M2 / M3 / M4）**：下载 `*_aarch64.dmg`\n'
+            printf -- '- **Intel Mac（x86_64）**：下载 `*_x64.dmg`\n\n'
+            printf '> **首次打开提示“已损坏”或“无法验证开发者”**：\n'
+            printf '> 本版本未经过付费 Apple 公证，拖入“应用程序”后请**右键点击应用 → 打开**（或在系统设置 → 隐私与安全性中点击“仍要打开”），或在终端执行：\n'
+            printf '> ```bash\n'
+            printf '> xattr -cr "/Applications/DBX-X.app"\n'
+            printf '> ```\n'
+            echo "$DELIM"
+          } >> "$GITHUB_OUTPUT"
+
+      # End-to-end free Mac path:
+      # 1) codesign needs non-empty identity -> ad-hoc "-"
+      # 2) ad-hoc CANNOT be notarized; never export APPLE_ID/PASSWORD/TEAM_ID on ad-hoc
+      # 3) incomplete secrets (empty Team ID) also must not be exported
+      - name: Resolve macOS signing (and optional notarization)
+        if: startsWith(matrix.platform, 'macos')
+        env:
+          ID_FROM_SECRET: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID_SECRET: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD_SECRET: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID_SECRET: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ID_FROM_SECRET:-}" ]; then
+            echo "APPLE_SIGNING_IDENTITY=$ID_FROM_SECRET" >> "$GITHUB_ENV"
+            echo "Using Apple signing identity from secrets."
+            ADHOC=0
+          else
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "Using ad-hoc macOS signing (free path; right-click Open)."
+            ADHOC=1
+          fi
+
+          TEAM="${APPLE_TEAM_ID_SECRET:-}"
+          TEAM_LEN=${#TEAM}
+          if [ "$ADHOC" -eq 0 ] \
+            && [ -n "${APPLE_ID_SECRET:-}" ] \
+            && [ -n "${APPLE_PASSWORD_SECRET:-}" ] \
+            && [ "$TEAM_LEN" -ge 3 ]; then
+            {
+              echo "APPLE_ID=$APPLE_ID_SECRET"
+              echo "APPLE_PASSWORD=$APPLE_PASSWORD_SECRET"
+              echo "APPLE_TEAM_ID=$TEAM"
+            } >> "$GITHUB_ENV"
+            echo "Notarization enabled (paid Apple Developer path)."
+          else
+            echo "Notarization disabled (ad-hoc or incomplete Apple credentials)."
+          fi
+
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.prepare.outputs.release_tag }}
+          releaseName: 'DBX-X ${{ needs.prepare.outputs.release_tag }}'
+          releaseBody: ${{ steps.release-notes.outputs.body }}
+          releaseDraft: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease }}
+          args: --target ${{ matrix.target }} ${{ steps.tauri-signing.outputs.extra_args }}
+
+      - name: Upload Windows portable ZIP
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          $version = "${env:RELEASE_TAG}".TrimStart("v")
+          $portableRoot = "portable"
+          $portableDir = Join-Path $portableRoot "DBX-X_${version}_x64"
+          $zipName = "DBX-X_${version}_x64-portable.zip"
+          $exePath = "target/${{ matrix.target }}/release/dbx.exe"
+
+          if (!(Test-Path $exePath)) {
+            Write-Error "Missing Windows executable: $exePath"
+            exit 1
+          }
+
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $exePath (Join-Path $portableDir "DBX-X.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $portableDir "LICENSE") -Force
+          Copy-Item "README.md" (Join-Path $portableDir "README.md") -Force
+          Set-Content -Path (Join-Path $portableDir "portable.dbx") -Value "" -NoNewline
+
+          Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath $zipName -Force
+          gh release upload "${env:RELEASE_TAG}" $zipName --repo "${env:GITHUB_REPOSITORY}" --clobber
+
+  cleanup-release-signatures:
+    needs: [prepare, build]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove standalone updater signature assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        shell: bash
+        run: |
+          mapfile -t SIG_ASSETS < <(
+            gh release view "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --json assets \
+              --jq '.assets[].name | select(endswith(".sig"))'
+          )
+
+          if [ "${#SIG_ASSETS[@]}" -eq 0 ]; then
+            echo "No standalone .sig release assets found."
+            exit 0
+          fi
+
+          for ASSET in "${SIG_ASSETS[@]}"; do
+            echo "Deleting release asset: ${ASSET}"
+            gh release delete-asset "${RELEASE_TAG}" "${ASSET}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --yes
+          done
+
+  jdbc-plugin:
+    needs: [prepare, cleanup-release-signatures, bump-jdbc-plugin-version]
+    if: ${{ always() && needs.bump-jdbc-plugin-version.result == 'success' && needs.cleanup-release-signatures.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Apply automatic JDBC plugin version bump
+        shell: bash
+        run: node .github/scripts/bump-jdbc-plugin-version.mjs "${{ needs.bump-jdbc-plugin-version.outputs.prev_tag }}" HEAD --write
+
+      - name: Read JDBC plugin version
+        id: jdbc-plugin
+        shell: bash
+        run: |
+          VERSION="$(grep -m1 '<version>' plugins/jdbc/pom.xml | sed -E 's/.*<version>([^<]+)<.*/\1/')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Package JDBC plugin
+        run: ./plugins/jdbc/package.sh
+
+      - name: Upload JDBC plugin asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          gh release upload "${RELEASE_TAG}" \
+            "plugins/jdbc/dist/dbx-jdbc-plugin-${{ steps.jdbc-plugin.outputs.version }}.zip" \
+            "plugins/jdbc/dist/dbx-jdbc-plugin-latest.zip" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
+
+      - name: Add JDBC plugin metadata to latest.json (when updater manifest exists)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        shell: bash
+        run: |
+          HAS_LATEST=$(gh release view "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --json assets \
+            --jq '.assets[] | select(.name == "latest.json") | .name')
+          if [ -z "$HAS_LATEST" ]; then
+            echo "No latest.json in release (updater signing key not configured); skipping latest.json augmentation."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/latest-json"
+          gh release download "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern latest.json \
+            --dir "$RUNNER_TEMP/latest-json"
+          node .github/scripts/augment-latest-json-jdbc-plugin.mjs \
+            "$RUNNER_TEMP/latest-json/latest.json" \
+            "${{ steps.jdbc-plugin.outputs.version }}" \
+            "1" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/dbx-jdbc-plugin-latest.zip"
+          gh release upload "${RELEASE_TAG}" \
+            "$RUNNER_TEMP/latest-json/latest.json" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
+
+  publish:
+    needs: [prepare, cleanup-release-signatures, jdbc-plugin]
+    if: ${{ always() && needs.cleanup-release-signatures.result == 'success' && needs.jdbc-plugin.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false --prerelease
+          else
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false --prerelease=false
+          fi
