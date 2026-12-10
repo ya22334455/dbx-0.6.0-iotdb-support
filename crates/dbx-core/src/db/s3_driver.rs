@@ -852,7 +852,7 @@ fn parse_list_objects_xml(bucket: &str, prefix: &str, delimiter: &str, body: &st
     let mut entries = Vec::new();
     for block in xml_blocks(body, "CommonPrefixes") {
         let key = xml_tag_text(&block, "Prefix").unwrap_or_default();
-        if key.is_empty() {
+        if key.is_empty() || key == prefix {
             continue;
         }
         entries.push(S3ObjectEntry {
