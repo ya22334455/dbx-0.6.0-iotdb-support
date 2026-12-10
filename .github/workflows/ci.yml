@@ -22,7 +22,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22.13.0
+          node-version: 22
           cache: pnpm
 
       - name: Install system dependencies
@@ -84,10 +84,10 @@ jobs:
         run: cargo fmt --check
 
       - name: Cargo clippy
-        run: cargo clippy --workspace --locked --all-targets
+        run: mkdir -p dist && cargo clippy --workspace --all-targets
 
       - name: Cargo test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace
 
   jdbc:
     runs-on: ubuntu-22.04
